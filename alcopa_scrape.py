@@ -51,7 +51,17 @@ HERE = Path(__file__).parent
 # /app/data while the captures went to /data — two places to mount, and one of
 # them silently ephemeral.
 DATA = Path(os.environ.get("ALCOPA_DATA") or (HERE / "data"))
-BASE = "https://www.alcopa-auction.fr"
+# Alcopa runs the SAME site, behind the SAME AWS WAF, on several country
+# domains: .es, .de and .it all answer the identical "Human Verification"
+# challenge (awswaf + challenge.js, HTTP 405 without a token) that this
+# scraper already solves for .fr. So a country is an environment variable, not
+# another scraper. (.be is a parked "domaine a vendre"; .nl does not resolve.)
+#   ALCOPA_BASE=https://www.alcopa-auction.es python alcopa_scrape.py ...
+# Keep a separate ALCOPA_DATA per country: the WAF token is a cookie and is
+# scoped to its own host, so sharing one token file across domains would hand
+# each run the wrong credential.
+BASE = os.environ.get("ALCOPA_BASE", "https://www.alcopa-auction.fr").rstrip("/")
+HOST = BASE.split("//", 1)[-1].lstrip("www.")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
 
@@ -1160,9 +1170,17 @@ def cmd_watch(args) -> None:
         # reading in this log, so make the miss impossible to overlook.
         priced = sum(1 for rec in recs if rec and rec.get("current_price") is not None)
         alarm = ""
-        if off <= 0 and got and not priced:
+        # A SWEEP has no single deadline, so `end` and `off` are both None here.
+        # The summary line used to assume ints and died on the sweep — after the
+        # rows had already been written, so the capture looked healthy right up
+        # until the process vanished. It killed the watcher twice on 3 Sep.
+        # Fetching worked; only the reporting was unwritable for that shape.
+        if got and not priced and (off is None or off <= 0):
             alarm = "   <-- NO PRICES: this sale closed before we got here"
-        print(f"  {time.strftime('%H:%M:%S', time.localtime(end))} T{off:+d}s  "
+        when = time.strftime("%H:%M:%S",
+                             time.localtime(end if end is not None else time.time()))
+        label = f"T{off:+d}s" if off is not None else "sweep"
+        print(f"  {when} {label}  "
               f"{got}/{len(urls)} lots, {priced} priced, in "
               f"{time.time() - t0:.1f}s{alarm}")
     if con is not None:
@@ -1208,6 +1226,38 @@ def cmd_refresh(args) -> None:
 SALE_RE = re.compile(r"/(?:vente-encheres-en-ligne|salle-de-vente-encheres)/"
                      r"[a-z0-9-]*/?(\d+)$")
 
+# A room sale ("vente en salle") and an online sale are different products
+# wearing the same catalogue. The room lot page shows the best PRE-SALE bid,
+# freezes it when the auctioneer starts, and strips it at the hammer — measured
+# 2026-09-03: 455 lots, 15 minutes of live room auction, zero price changes. So
+# a room lot can never yield the one number this project exists to collect, and
+# the 451 room "hammer prices" already stored were pre-sale bids that biased the
+# margin model low. Only the sale URL distinguishes them; the lot URL does not.
+# ⚠️ Alcopa-specific. Other houses (VPauto) DO publish "Adjugé" on room sales —
+# do not port this exclusion to them.
+ROOM_SALE_RE = re.compile(r"/salle-de-vente-encheres/")
+
+
+def _is_room_sale(url: str, html: str) -> bool:
+    """True when a sale is a 'vente en salle', so no hammer price will appear.
+
+    🔴 The PAGE decides, not the URL. Alcopa serves at least one genuinely
+    online sale — the 100% electrique "internet" sale — from a
+    /salle-de-vente-encheres/ path, and a URL-only test silently dropped it
+    while the site listed it under "Vente Web / Frais inclus". The fee label is
+    the same signal the lot parser already trusts (see parse_lot): "Frais
+    inclus" is online, "Frais en sus" is a room.
+
+    Counted rather than matched once, because a page carries boilerplate as
+    well as lot cards; the label that appears more often is the sale's own.
+    The URL is consulted only when the page says neither.
+    """
+    inclus = len(re.findall(r"Frais\s+inclus|fees included", html, re.I))
+    en_sus = len(re.findall(r"Frais\s+en\s+sus|fees in addition", html, re.I))
+    if inclus != en_sus:
+        return en_sus > inclus
+    return bool(ROOM_SALE_RE.search(url))
+
 
 def _persist_ends(lots: dict) -> int:
     """Push closing times into the database as soon as they are known.
@@ -1248,8 +1298,10 @@ def cmd_sales(args) -> None:
     sale_urls: list[str] = []
     for sm in sales_map:
         for u in re.findall(r"<loc>([^<]+)</loc>", fetch(sm)):
-            # keep the French canonical form only; the other locales repeat it
-            if re.search(r"alcopa-auction\.fr/(?:vente|salle)", u) and SALE_RE.search(u):
+            # keep the canonical form for THIS country only; the other locales
+            # repeat it. Derived from BASE so a non-French run does not throw
+            # away every sale it just crawled.
+            if re.search(re.escape(HOST) + r"/(?:vente|salle)", u) and SALE_RE.search(u):
                 sale_urls.append(u)
     sale_urls = sorted(set(sale_urls))
     print(f"{len(sale_urls)} sales in the sitemap")
@@ -1263,6 +1315,7 @@ def cmd_sales(args) -> None:
     # clock is actually needed tonight — waited behind it. Combined with the
     # per-sale commit below, the most urgent deadlines now land first.
     heads: list[tuple[int, str, str]] = []
+    rooms_skipped: list[str] = []
     for su in sale_urls:
         try:
             first = fetch(su)
@@ -1276,7 +1329,16 @@ def cmd_sales(args) -> None:
         end = int(ts.group(1))
         if end < now - 600 or end > now + args.horizon:
             continue
+        # Room sales are dropped HERE, not from the url list above: the sale
+        # page we just fetched for the clock is also the thing that knows
+        # whether fees are included, and that is the only reliable signal.
+        if not getattr(args, "include_rooms", False) and _is_room_sale(su, first):
+            rooms_skipped.append(su)
+            continue
         heads.append((end, su, first))
+    if rooms_skipped:
+        print(f"  {len(rooms_skipped)} room sales skipped "
+              f"(no hammer price is ever published for them)")
     heads.sort()
     print(f"{len(heads)} sales inside the horizon, walking soonest first:",
           ", ".join(time.strftime('%d %b %H:%M', time.localtime(h[0]))
@@ -1507,6 +1569,11 @@ def main() -> None:
                     help="only sales closing within this many seconds")
     sa.add_argument("--max-pages", type=int, default=90)
     sa.add_argument("--out")
+    sa.add_argument("--include-rooms", action="store_true",
+                    help="also crawl 'salle de vente' room sales. Off by "
+                         "default: a room lot never publishes a hammer price, "
+                         "so the rows cost a long crawl and then poison the "
+                         "margin model with pre-sale bids")
     mg = sub.add_parser("merge")
     mg.add_argument("files", nargs="+", metavar="JSONL",
                     help="watch output to fold back into the database")
